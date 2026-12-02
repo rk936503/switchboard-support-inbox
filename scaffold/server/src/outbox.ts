@@ -103,6 +103,7 @@ async function deliver(db: Db, job: OutboundJob): Promise<void> {
       const seconds = Number(response.headers.get('retry-after'));
       const waitMs = response.status === 429 && Number.isFinite(seconds) && seconds > 0
         ? seconds * 1000 : Math.min(60_000, retryBaseMs * 2 ** Math.min(Number(job.attempts) - 1, 6));
+      if (response.status === 429) await setWorkspaceCooldown(workspace, waitMs);
       await defer(db, job, waitMs, `provider ${response.status}`);
       return;
     }
@@ -120,26 +121,35 @@ async function defer(db: Db, job: OutboundJob, waitMs: number, reason: string): 
   });
 }
 
-// Shared token bucket: capacity 8, refill 4/second, matching Pigeon's contract.
-// Redis TIME keeps multiple server copies from making decisions on skewed clocks.
+// Shared conservative token bucket plus provider cooldown, across all copies.
+// Redis TIME keeps the rate decision independent of app-host clock skew.
 async function takeWorkspaceToken(workspace: string): Promise<number> {
   const script = `
+    local cooldown = redis.call('PTTL', KEYS[2])
+    if cooldown > 0 then return cooldown end
     local tm = redis.call('TIME')
     local now = tonumber(tm[1]) * 1000 + math.floor(tonumber(tm[2]) / 1000)
     local values = redis.call('HMGET', KEYS[1], 'tokens', 'updatedAt')
-    local tokens = tonumber(values[1]) or 8
+    local tokens = tonumber(values[1]) or 6
     local updatedAt = tonumber(values[2]) or now
-    tokens = math.min(8, tokens + math.max(0, now - updatedAt) * 4 / 1000)
+    tokens = math.min(6, tokens + math.max(0, now - updatedAt) * 3 / 1000)
     local wait = 0
-    if tokens >= 1 then tokens = tokens - 1 else wait = math.ceil((1 - tokens) * 250) end
+    if tokens >= 1 then tokens = tokens - 1 else wait = math.ceil((1 - tokens) * 1000 / 3) end
     redis.call('HSET', KEYS[1], 'tokens', tokens, 'updatedAt', now)
     redis.call('PEXPIRE', KEYS[1], 10000)
     return wait
   `;
-  const result: unknown = await getRedis().eval(script, 1, `switchboard:pigeon:bucket:${workspace}`);
+  const result: unknown = await getRedis().eval(script, 2,
+    `switchboard:pigeon:bucket:${workspace}`,
+    `switchboard:pigeon:cooldown:${workspace}`,
+  );
   const waitMs = Number(result);
   if (!Number.isFinite(waitMs) || waitMs < 0) throw new Error('Invalid workspace rate-limit response');
   return waitMs;
+}
+
+async function setWorkspaceCooldown(workspace: string, waitMs: number): Promise<void> {
+  await getRedis().set(`switchboard:pigeon:cooldown:${workspace}`, '1', 'PX', waitMs + 250);
 }
 
 function isDuplicateKey(error: unknown): boolean {
