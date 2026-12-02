@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { Db } from 'mongodb';
 import { config } from './config.js';
+import { appendWorkspaceEvent } from './workspace-events.js';
 
 export type PigeonEvent = {
   id?: string;
@@ -59,7 +60,7 @@ export async function storeAndApplyEvent(db: Db, eventId: string, event: PigeonE
   if (!stored) throw new Error('Pigeon event was not durably stored');
   if (stored.state === 'processed') return;
   try {
-    await applyEvent(db, stored.event);
+    await applyEvent(db, stored.event, eventId);
     await events.updateOne({ _id: eventId }, { $set: { state: 'processed', processedAt: new Date() } });
   } catch (error) {
     // The event itself is durable, so it is safe to acknowledge and let recovery
@@ -73,7 +74,7 @@ export async function recoverPendingEvents(db: Db): Promise<void> {
   const pending = await events.find({ state: 'pending' }).limit(100).toArray();
   for (const record of pending) {
     try {
-      await applyEvent(db, record.event as PigeonEvent);
+      await applyEvent(db, record.event, record._id);
       await events.updateOne({ _id: record._id }, { $set: { state: 'processed', processedAt: new Date() } });
     } catch (error) {
       console.error('Could not apply stored Pigeon event', record._id, error);
@@ -81,7 +82,7 @@ export async function recoverPendingEvents(db: Db): Promise<void> {
   }
 }
 
-async function applyEvent(db: Db, event: PigeonEvent): Promise<void> {
+async function applyEvent(db: Db, event: PigeonEvent, eventId: string): Promise<void> {
   const data = event.data ?? {};
   if (event.type === 'message.inbound') {
     const messageId = data.message_id;
@@ -107,6 +108,9 @@ async function applyEvent(db: Db, event: PigeonEvent): Promise<void> {
     } catch (error) {
       if (!isDuplicateKey(error) || !await conversations.findOne({ workspace: event.workspace, contact })) throw error;
     }
+    await appendWorkspaceEvent(db, event.workspace, `inbound:${messageId}`, {
+      type: 'message.inbound', contact, message_id: messageId,
+    });
     return;
   }
   if (event.type === 'message.status') {
@@ -118,7 +122,10 @@ async function applyEvent(db: Db, event: PigeonEvent): Promise<void> {
     if (!existing) return;
     if (statusRank(status) < 0) return;
     if (statusRank(status) > statusRank(String(existing.status))) {
-      await outbound.updateOne({ _id: existing._id }, { $set: { status, updatedAt: new Date() } });
+      const updated = await outbound.updateOne({ _id: existing._id }, { $set: { status, updatedAt: new Date() } });
+      if (updated.modifiedCount) await appendWorkspaceEvent(db, event.workspace, `status:${eventId}`, {
+        type: 'message.status', contact: existing.contact, client_ref: clientRef, status,
+      });
     }
   }
 }

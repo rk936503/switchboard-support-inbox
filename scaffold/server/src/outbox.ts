@@ -22,21 +22,25 @@ type OutboundJob = ReplyInput & {
 };
 
 export async function enqueueReply(db: Db, input: ReplyInput): Promise<void> {
-  try {
-    await db.collection('conversations').updateOne(
-      { workspace: input.workspace, contact: input.contact },
-      { $setOnInsert: { workspace: input.workspace, contact: input.contact, assignee: null, closed: false, createdAt: new Date() } },
-      { upsert: true },
-    );
-  } catch (error) {
-    if (!isDuplicateKey(error) || !await db.collection('conversations').findOne({ workspace: input.workspace, contact: input.contact })) throw error;
-  }
+  await ensureConversation(db, input.workspace, input.contact);
   try {
     await db.collection<OutboundJob>('outbound').insertOne({
       _id: randomUUID(), ...input, status: 'queued', attempts: 0, availableAt: new Date(), createdAt: new Date(),
     });
   } catch (error) {
     if (!isDuplicateKey(error)) throw error;
+  }
+}
+
+export async function ensureConversation(db: Db, workspace: string, contact: string): Promise<void> {
+  try {
+    await db.collection('conversations').updateOne(
+      { workspace, contact },
+      { $setOnInsert: { workspace, contact, assignee: null, closed: false, createdAt: new Date() }, $max: { lastActivityAt: new Date() } },
+      { upsert: true },
+    );
+  } catch (error) {
+    if (!isDuplicateKey(error) || !await db.collection('conversations').findOne({ workspace, contact })) throw error;
   }
 }
 
